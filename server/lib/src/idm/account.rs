@@ -1025,6 +1025,20 @@ impl IdmServerProxyWriteTransaction<'_> {
             PartialValue::Refer(dose.session_id),
         )]);
 
+        // We only elevate a ReadOnly identity to ReadWrite when a user is revoking their own
+        // OAuth2 session, so they don't have to force a re-auth to do so. Any other case
+        // (admin revoking another user's session, synchronise identities, etc) must present a
+        // genuine ReadWrite scope or it will be denied by the access-control layer.
+        let projected_ident;
+        let ident = if dose.ident.get_uuid() == dose.target
+            && dose.ident.access_scope() == AccessScope::ReadOnly
+        {
+            projected_ident = dose.ident.project_with_scope(AccessScope::ReadWrite);
+            &projected_ident
+        } else {
+            &dose.ident
+        };
+
         self.qs_write
             .impersonate_modify(
                 // Filter as executed
@@ -1044,9 +1058,7 @@ impl IdmServerProxyWriteTransaction<'_> {
                     )
                 ])),
                 &modlist,
-                // Provide the event to impersonate. We project this with readwrite capability
-                // so users can revoke their own OAuth2 sessions without a forced re-auth.
-                &dose.ident.project_with_scope(AccessScope::ReadWrite),
+                ident,
             )
             .map_err(|e| {
                 admin_error!("Failed to destroy user oauth2 session {:?}", e);
