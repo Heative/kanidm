@@ -954,6 +954,26 @@ impl DestroySessionTokenEvent {
     }
 }
 
+pub struct DestroyOAuth2SessionEvent {
+    // Who initiated this?
+    pub ident: Identity,
+    // Who is it targeting?
+    pub target: Uuid,
+    // Which oauth2 session id.
+    pub session_id: Uuid,
+}
+
+impl DestroyOAuth2SessionEvent {
+    #[cfg(test)]
+    pub fn new_internal(target: Uuid, session_id: Uuid) -> Self {
+        DestroyOAuth2SessionEvent {
+            ident: Identity::from_internal(),
+            target,
+            session_id,
+        }
+    }
+}
+
 impl IdmServerProxyWriteTransaction<'_> {
     pub fn account_destroy_session_token(
         &mut self,
@@ -991,6 +1011,45 @@ impl IdmServerProxyWriteTransaction<'_> {
             )
             .map_err(|e| {
                 admin_error!("Failed to destroy user auth token {:?}", e);
+                e
+            })
+    }
+
+    pub fn account_destroy_oauth2_session(
+        &mut self,
+        dose: &DestroyOAuth2SessionEvent,
+    ) -> Result<(), OperationError> {
+        // Delete the oauth2 session with the matching session id.
+        let modlist = ModifyList::new_list(vec![Modify::Removed(
+            Attribute::OAuth2Session,
+            PartialValue::Refer(dose.session_id),
+        )]);
+
+        self.qs_write
+            .impersonate_modify(
+                // Filter as executed
+                &filter!(f_and!([
+                    f_eq(Attribute::Uuid, PartialValue::Uuid(dose.target)),
+                    f_eq(
+                        Attribute::OAuth2Session,
+                        PartialValue::Refer(dose.session_id)
+                    )
+                ])),
+                // Filter as intended (acp)
+                &filter_all!(f_and!([
+                    f_eq(Attribute::Uuid, PartialValue::Uuid(dose.target)),
+                    f_eq(
+                        Attribute::OAuth2Session,
+                        PartialValue::Refer(dose.session_id)
+                    )
+                ])),
+                &modlist,
+                // Provide the event to impersonate. We project this with readwrite capability
+                // so users can revoke their own OAuth2 sessions without a forced re-auth.
+                &dose.ident.project_with_scope(AccessScope::ReadWrite),
+            )
+            .map_err(|e| {
+                admin_error!("Failed to destroy user oauth2 session {:?}", e);
                 e
             })
     }

@@ -998,6 +998,7 @@ pub static IDM_ACP_SELF_WRITE_DL8: LazyLock<BuiltinAcp> = LazyLock::new(|| {
             Attribute::PassKeys,
             Attribute::AttestedPasskeys,
             Attribute::UserAuthTokenSession,
+            Attribute::OAuth2Session,
             Attribute::ApplicationPassword,
         ],
         modify_present_attrs: vec![
@@ -1056,7 +1057,8 @@ pub static IDM_ACP_ACCOUNT_SELF_WRITE_V1: LazyLock<BuiltinAcp> = LazyLock::new(|
         receiver: BuiltinAcpReceiver::Group ( vec![UUID_IDM_ALL_ACCOUNTS] ),
         target: BuiltinAcpTarget::Filter(ProtoFilter::SelfUuid),
         modify_removed_attrs: vec![
-            Attribute::UserAuthTokenSession
+            Attribute::UserAuthTokenSession,
+            Attribute::OAuth2Session
             ],
         ..Default::default()
 }

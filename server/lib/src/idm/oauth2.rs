@@ -1028,7 +1028,14 @@ impl Oauth2ResourceServersWriteTransaction<'_> {
                 let scopes_supported: BTreeSet<String> = scope_maps
                     .values()
                     .flat_map(|bts| bts.iter())
-                    .chain(sup_scope_maps.values().flat_map(|bts| bts.iter()))
+                    .chain(
+                        sup_scope_maps
+                            .values()
+                            .flat_map(|bts| bts.iter())
+                            // offline_access must only be advertised when it is explicitly
+                            // grantable via scope_maps, never via sup_scope_maps.
+                            .filter(|s| s.as_str() != OAUTH2_SCOPE_OFFLINE_ACCESS),
+                    )
                     .cloned()
                     .collect();
 
@@ -1642,7 +1649,15 @@ impl IdmServerProxyWriteTransaction<'_> {
 
         // ==== We are now GOOD TO GO! ====
         // Grant the access token response.
-        let parent_session_id = Some(code_xchg.session_id);
+        //
+        // When offline_access is granted the OAuth2 session is explicitly detached from the
+        // parent user auth token so that refresh/access tokens outlive the user's Kanidm
+        // session (logout, expiry, revocation).
+        let parent_session_id = if code_xchg.scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS) {
+            None
+        } else {
+            Some(code_xchg.session_id)
+        };
         let session_id = Uuid::new_v4();
 
         let scopes = code_xchg.scopes;
@@ -1766,8 +1781,21 @@ impl IdmServerProxyWriteTransaction<'_> {
                     return Err(Oauth2Error::InvalidGrant);
                 }
 
+                let offline_access_requested = scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS);
+
                 // Check the scopes are equal or subset, OR none.
                 let update_scopes = if let Some(req_scopes) = req_scopes {
+                    // A detached offline session must not be silently downgraded to an online
+                    // one by stripping offline_access, as the session would remain detached
+                    // but would no longer convey offline access semantics.
+                    if offline_access_requested && !req_scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS)
+                    {
+                        warn!(
+                            "offline_access can not be removed by a refresh token scope request."
+                        );
+                        return Err(Oauth2Error::InvalidScope);
+                    }
+
                     if req_scopes.is_subset(&scopes) {
                         debug!("oauth2 scopes requested, checked as valid.");
                         // We have to return the requested set since it
@@ -1782,6 +1810,63 @@ impl IdmServerProxyWriteTransaction<'_> {
                     // Return the initial set of scopes.
                     scopes
                 };
+
+                // Re-verify the account's current group membership still authorizes every
+                // scope being retained. Group membership may have changed since the token was
+                // issued, so access is revoked as soon as authorization is lost.
+                let memberof = entry.get_ava_refer(Attribute::MemberOf);
+
+                let current_scope_map_scopes: BTreeSet<String> = memberof
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|group| o2rs.scope_maps.get(group))
+                    .flat_map(|scopes| scopes.iter())
+                    .cloned()
+                    .collect();
+
+                let current_sup_scopes: BTreeSet<String> = memberof
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|group| o2rs.sup_scope_maps.get(group))
+                    .flat_map(|scopes| scopes.iter())
+                    // offline_access is never granted via sup_scope_maps.
+                    .filter(|s| s.as_str() != OAUTH2_SCOPE_OFFLINE_ACCESS)
+                    .cloned()
+                    .collect();
+
+                let current_allowed_scopes: BTreeSet<String> = current_scope_map_scopes
+                    .union(&current_sup_scopes)
+                    .cloned()
+                    .collect();
+
+                let scopes_still_authorized = update_scopes.is_subset(&current_allowed_scopes)
+                    && (!offline_access_requested
+                        || current_scope_map_scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS));
+
+                if !scopes_still_authorized {
+                    security_info!(
+                        ?uuid,
+                        ?session_id,
+                        "Account no longer has authorization for the refresh token scopes, revoking OAuth2 session"
+                    );
+
+                    let modlist = ModifyList::new_list(vec![Modify::Removed(
+                        Attribute::OAuth2Session,
+                        PartialValue::Refer(session_id),
+                    )]);
+
+                    self.qs_write
+                        .internal_modify(
+                            &filter!(f_eq(Attribute::Uuid, PartialValue::Uuid(uuid))),
+                            &modlist,
+                        )
+                        .map_err(|e| {
+                            admin_error!("Failed to modify - revoke OAuth2 session {:?}", e);
+                            Oauth2Error::ServerError(e)
+                        })?;
+
+                    return Err(Oauth2Error::InvalidGrant);
+                }
 
                 // ----------
                 // good to go
@@ -1930,6 +2015,13 @@ impl IdmServerProxyWriteTransaction<'_> {
         ct: Duration,
     ) -> Result<AccessTokenResponse, Oauth2Error> {
         let req_scopes = req_scopes.cloned().unwrap_or_default();
+
+        // RFC 6749 §4.4.3 - the client credentials grant can not issue refresh tokens,
+        // so offline_access is not valid for it.
+        if req_scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS) {
+            admin_warn!("client_credentials grant can not request offline_access");
+            return Err(Oauth2Error::InvalidScope);
+        }
 
         // Validate all request scopes have valid syntax.
         validate_scopes(&req_scopes)?;
@@ -3802,12 +3894,26 @@ fn process_requested_scopes_for_identity(
         return Err(Oauth2Error::AccessDenied);
     }
 
-    let granted_scopes: BTreeSet<String> = o2rs
+    let mut sup_scopes: BTreeSet<String> = o2rs
         .sup_scope_maps
         .iter()
         .filter_map(|(u, m)| ident.is_memberof(*u).then_some(m.iter()))
         .flatten()
         .cloned()
+        .collect();
+
+    // offline_access is never granted implicitly through sup_scope_maps. It must be
+    // explicitly requested and authorized via scope_maps.
+    if sup_scopes.remove(OAUTH2_SCOPE_OFFLINE_ACCESS)
+        && !req_scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS)
+    {
+        warn!(
+            "offline_access is present in sup_scope_maps but was not requested; ignoring it. offline_access must be requested explicitly."
+        );
+    }
+
+    let granted_scopes: BTreeSet<String> = sup_scopes
+        .into_iter()
         .chain(req_scopes.iter().cloned())
         .collect();
 
@@ -3907,6 +4013,7 @@ mod tests {
     use crate::{
         credential::Credential,
         idm::{
+            account::{DestroyOAuth2SessionEvent, DestroySessionTokenEvent},
             accountpolicy::ResolvedAccountPolicy,
             oauth2::{
                 host_is_local, parse_basic_authz, AuthoriseResponse, Oauth2Error, OauthRSType,
@@ -4340,6 +4447,42 @@ mod tests {
         assert!(idms_prox_write.commit().is_ok());
 
         token_response
+    }
+
+    async fn add_scope_to_rs_scope_map(
+        idms: &IdmServer,
+        ct: Duration,
+        rs_uuid: Uuid,
+        group: Uuid,
+        scope: &str,
+    ) {
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+
+        let entry = idms_prox_write
+            .qs_write
+            .internal_search_uuid(rs_uuid)
+            .expect("Failed to retrieve OAuth2 resource entry");
+
+        let mut scope_map = entry
+            .get_ava_as_oauthscopemaps(Attribute::OAuth2RsScopeMap)
+            .and_then(|maps| maps.get(&group).cloned())
+            .unwrap_or_default();
+        scope_map.insert(scope.to_string());
+
+        let modlist = ModifyList::new_list(vec![Modify::Present(
+            Attribute::OAuth2RsScopeMap,
+            Value::new_oauthscopemap(group, scope_map).expect("invalid oauthscope"),
+        )]);
+
+        idms_prox_write
+            .qs_write
+            .internal_modify(
+                &filter!(f_eq(Attribute::Uuid, PartialValue::Uuid(rs_uuid))),
+                &modlist,
+            )
+            .expect("Failed to modify OAuth2 resource server");
+
+        idms_prox_write.commit().expect("failed to commit");
     }
 
     async fn validate_id_token(idms: &IdmServer, ct: Duration, id_token: &str) -> OidcToken {
@@ -7832,6 +7975,347 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(access_token_response_5_err, Oauth2Error::InvalidScope);
+
+        assert!(idms_prox_write.commit().is_ok());
+    }
+
+    #[idm_test]
+    async fn test_idm_oauth2_offline_access_detaches_and_survives_uat_revocation(
+        idms: &IdmServer,
+        _idms_delayed: &mut IdmServerDelayed,
+    ) {
+        let ct = Duration::from_secs(TEST_CURRENT_TIME);
+        let (secret, _uat, ident, rs_uuid) =
+            setup_oauth2_resource_server_basic(idms, ct, true, false, false).await;
+
+        add_scope_to_rs_scope_map(
+            idms,
+            ct,
+            rs_uuid,
+            UUID_IDM_ALL_ACCOUNTS,
+            OAUTH2_SCOPE_OFFLINE_ACCESS,
+        )
+        .await;
+
+        let client_authz = ClientAuthInfo::encode_basic("test_resource_server", secret.as_str());
+
+        let access_token_response = perform_oauth2_exchange(
+            idms,
+            &ident,
+            ct,
+            client_authz.clone(),
+            format!("{} {}", OAUTH2_SCOPE_OPENID, OAUTH2_SCOPE_OFFLINE_ACCESS),
+        )
+        .await;
+
+        assert!(access_token_response
+            .scope
+            .contains(OAUTH2_SCOPE_OFFLINE_ACCESS));
+
+        let refresh_token = access_token_response
+            .refresh_token
+            .clone()
+            .expect("no refresh token was issued");
+
+        // The OAuth2 session must be detached from the parent UAT.
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+
+        let entry = idms_prox_write
+            .qs_write
+            .internal_search_uuid(UUID_TESTPERSON_1)
+            .expect("failed");
+        let (oauth2_session_id, oauth2_session) = entry
+            .get_ava_as_oauth2session_map(Attribute::OAuth2Session)
+            .and_then(|sessions| sessions.first_key_value())
+            .expect("no oauth2 session found");
+        assert!(oauth2_session.parent.is_none());
+        let oauth2_session_id = *oauth2_session_id;
+
+        // A refresh must not be allowed to strip offline_access, otherwise the detached
+        // session would silently stop being an offline session.
+        let token_req: AccessTokenRequest = GrantTypeReq::RefreshToken {
+            refresh_token: refresh_token.clone(),
+            scope: Some(btreeset![OAUTH2_SCOPE_OPENID.to_string()]),
+        }
+        .into();
+        assert_eq!(
+            idms_prox_write
+                .check_oauth2_token_exchange(&client_authz, &token_req, ct)
+                .unwrap_err(),
+            Oauth2Error::InvalidScope
+        );
+
+        // Revoke the parent UAT.
+        let uat_session_id = ident.get_session_id();
+        let dte = DestroySessionTokenEvent::new_internal(UUID_TESTPERSON_1, uat_session_id);
+        idms_prox_write
+            .account_destroy_session_token(&dte)
+            .expect("failed to revoke uat");
+        assert!(idms_prox_write.commit().is_ok());
+
+        // A detached offline session must refresh even after the UAT is revoked.
+        let ct = Duration::from_secs(TEST_CURRENT_TIME + 10);
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+
+        let token_req: AccessTokenRequest = GrantTypeReq::RefreshToken {
+            refresh_token,
+            scope: None,
+        }
+        .into();
+        let refreshed = idms_prox_write
+            .check_oauth2_token_exchange(&client_authz, &token_req, ct)
+            .expect("offline refresh should survive uat revocation");
+
+        let refreshed_refresh_token = refreshed
+            .refresh_token
+            .clone()
+            .expect("no refresh token was issued");
+        assert!(idms_prox_write.commit().is_ok());
+
+        // Destroy the OAuth2 session via the revocation API, as the user themself. This
+        // exercises the self-write ACP path.
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+        let dose = DestroyOAuth2SessionEvent {
+            ident: ident.clone(),
+            target: UUID_TESTPERSON_1,
+            session_id: oauth2_session_id,
+        };
+        idms_prox_write
+            .account_destroy_oauth2_session(&dose)
+            .expect("failed to destroy oauth2 session");
+        assert!(idms_prox_write.commit().is_ok());
+
+        // Subsequent refresh must fail.
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+        let token_req: AccessTokenRequest = GrantTypeReq::RefreshToken {
+            refresh_token: refreshed_refresh_token,
+            scope: None,
+        }
+        .into();
+        assert_eq!(
+            idms_prox_write
+                .check_oauth2_token_exchange(&client_authz, &token_req, ct)
+                .unwrap_err(),
+            Oauth2Error::InvalidGrant
+        );
+        assert!(idms_prox_write.commit().is_ok());
+    }
+
+    #[idm_test]
+    async fn test_idm_oauth2_offline_access_revoked_when_group_removed(
+        idms: &IdmServer,
+        _idms_delayed: &mut IdmServerDelayed,
+    ) {
+        let ct = Duration::from_secs(TEST_CURRENT_TIME);
+        let (secret, _uat, ident, rs_uuid) =
+            setup_oauth2_resource_server_basic(idms, ct, true, false, false).await;
+
+        add_scope_to_rs_scope_map(
+            idms,
+            ct,
+            rs_uuid,
+            UUID_TESTGROUP,
+            OAUTH2_SCOPE_OFFLINE_ACCESS,
+        )
+        .await;
+
+        let client_authz = ClientAuthInfo::encode_basic("test_resource_server", secret.as_str());
+
+        let access_token_response = perform_oauth2_exchange(
+            idms,
+            &ident,
+            ct,
+            client_authz.clone(),
+            format!("{} {}", OAUTH2_SCOPE_OPENID, OAUTH2_SCOPE_OFFLINE_ACCESS),
+        )
+        .await;
+
+        let refresh_token = access_token_response
+            .refresh_token
+            .clone()
+            .expect("no refresh token was issued");
+
+        // Remove the user from the group that grants offline_access.
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+        let modlist = ModifyList::new_list(vec![Modify::Removed(
+            Attribute::Member,
+            PartialValue::Refer(UUID_TESTPERSON_1),
+        )]);
+        idms_prox_write
+            .qs_write
+            .internal_modify(
+                &filter!(f_eq(Attribute::Uuid, PartialValue::Uuid(UUID_TESTGROUP))),
+                &modlist,
+            )
+            .expect("failed to remove member");
+        assert!(idms_prox_write.commit().is_ok());
+
+        // Refresh must now be rejected and the OAuth2 session revoked.
+        let ct = Duration::from_secs(TEST_CURRENT_TIME + 10);
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+
+        let token_req: AccessTokenRequest = GrantTypeReq::RefreshToken {
+            refresh_token,
+            scope: None,
+        }
+        .into();
+        assert_eq!(
+            idms_prox_write
+                .check_oauth2_token_exchange(&client_authz, &token_req, ct)
+                .unwrap_err(),
+            Oauth2Error::InvalidGrant
+        );
+
+        let entry = idms_prox_write
+            .qs_write
+            .internal_search_uuid(UUID_TESTPERSON_1)
+            .expect("failed");
+        let valid = entry
+            .get_ava_as_oauth2session_map(Attribute::OAuth2Session)
+            .and_then(|sessions| sessions.first_key_value())
+            .map(|(_, session)| !matches!(session.state, SessionState::RevokedAt(_)))
+            .unwrap_or(false);
+        assert!(!valid, "the oauth2 session must be revoked");
+
+        assert!(idms_prox_write.commit().is_ok());
+    }
+
+    #[idm_test]
+    async fn test_idm_oauth2_offline_access_requires_scope_map(
+        idms: &IdmServer,
+        _idms_delayed: &mut IdmServerDelayed,
+    ) {
+        let ct = Duration::from_secs(TEST_CURRENT_TIME);
+        let (_secret, _uat, ident, rs_uuid) =
+            setup_oauth2_resource_server_basic(idms, ct, true, false, false).await;
+
+        let idms_prox_read = idms.proxy_read().await.unwrap();
+        let pkce_secret = PkceS256Secret::default();
+        let auth_req_ctx = AuthorisationRequestContext { resumed: false };
+
+        // offline_access is not in scope_maps, so requesting it is denied.
+        let auth_req = AuthorisationRequest {
+            response_type: ResponseType::Code,
+            response_mode: None,
+            client_id: "test_resource_server".to_string(),
+            state: Some("123".to_string()),
+            pkce_request: Some(pkce_secret.to_request()),
+            redirect_uri: Url::parse("https://demo.example.com/oauth2/result").unwrap(),
+            scope: btreeset![
+                OAUTH2_SCOPE_OPENID.to_string(),
+                OAUTH2_SCOPE_OFFLINE_ACCESS.to_string()
+            ],
+            nonce: Some("abcdef".to_string()),
+            oidc_ext: Default::default(),
+            max_age: None,
+            prompt: Default::default(),
+            ui_locales: Default::default(),
+            unknown_keys: Default::default(),
+        };
+
+        assert_eq!(
+            idms_prox_read
+                .check_oauth2_authorisation(Some(&ident), &auth_req, &auth_req_ctx, ct)
+                .unwrap_err(),
+            Oauth2Error::AccessDenied
+        );
+
+        drop(idms_prox_read);
+
+        // Add offline_access to sup_scope_maps only. It must not be advertised in discovery,
+        // and it must not be implicitly granted.
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+        let entry = idms_prox_write
+            .qs_write
+            .internal_search_uuid(rs_uuid)
+            .expect("Failed to retrieve OAuth2 resource entry");
+        let mut sup_scope_map = entry
+            .get_ava_as_oauthscopemaps(Attribute::OAuth2RsSupScopeMap)
+            .and_then(|maps| maps.get(&UUID_IDM_ALL_ACCOUNTS).cloned())
+            .unwrap_or_default();
+        sup_scope_map.insert(OAUTH2_SCOPE_OFFLINE_ACCESS.to_string());
+
+        let modlist = ModifyList::new_list(vec![Modify::Present(
+            Attribute::OAuth2RsSupScopeMap,
+            Value::new_oauthscopemap(UUID_IDM_ALL_ACCOUNTS, sup_scope_map)
+                .expect("invalid oauthscope"),
+        )]);
+        idms_prox_write
+            .qs_write
+            .internal_modify(
+                &filter!(f_eq(Attribute::Uuid, PartialValue::Uuid(rs_uuid))),
+                &modlist,
+            )
+            .expect("Failed to modify OAuth2 resource server");
+        assert!(idms_prox_write.commit().is_ok());
+
+        let idms_prox_read = idms.proxy_read().await.unwrap();
+        let o2rs = idms_prox_read
+            .oauth2rs
+            .inner
+            .rs_set_get("test_resource_server")
+            .expect("no such resource server");
+        assert!(
+            !o2rs.scopes_supported.contains(OAUTH2_SCOPE_OFFLINE_ACCESS),
+            "offline_access from sup_scope_maps must not be advertised"
+        );
+
+        // Requesting only openid must not implicitly grant offline_access.
+        let auth_req = auth_req_with_prompt(pkce_secret.to_request(), Vec::new());
+        let result = idms_prox_read
+            .check_oauth2_authorisation(Some(&ident), &auth_req, &auth_req_ctx, ct)
+            .expect("openid request should succeed");
+        let AuthoriseResponse::ConsentRequested { scopes, .. } = result else {
+            unreachable!("expected consent request, got: {result:?}");
+        };
+        assert!(!scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS));
+
+        // Requesting offline_access is still denied because it is not in scope_maps.
+        let auth_req = AuthorisationRequest {
+            scope: btreeset![
+                OAUTH2_SCOPE_OPENID.to_string(),
+                OAUTH2_SCOPE_OFFLINE_ACCESS.to_string()
+            ],
+            ..auth_req
+        };
+        assert_eq!(
+            idms_prox_read
+                .check_oauth2_authorisation(Some(&ident), &auth_req, &auth_req_ctx, ct)
+                .unwrap_err(),
+            Oauth2Error::AccessDenied
+        );
+    }
+
+    #[idm_test]
+    async fn test_idm_oauth2_client_credentials_offline_access_invalid(
+        idms: &IdmServer,
+        _idms_delayed: &mut IdmServerDelayed,
+    ) {
+        let ct = Duration::from_secs(TEST_CURRENT_TIME);
+        let (secret, _uat, _ident, _) =
+            setup_oauth2_resource_server_basic(idms, ct, true, false, false).await;
+
+        let mut idms_prox_write = idms.proxy_write(ct).await.unwrap();
+
+        let token_req = AccessTokenRequest {
+            grant_type: GrantTypeReq::ClientCredentials {
+                scope: Some(btreeset![
+                    OAUTH2_SCOPE_OPENID.to_string(),
+                    OAUTH2_SCOPE_OFFLINE_ACCESS.to_string()
+                ]),
+            },
+            client_post_auth: ClientPostAuth {
+                client_id: Some("test_resource_server".to_string()),
+                client_secret: Some(secret),
+            },
+        };
+
+        assert_eq!(
+            idms_prox_write
+                .check_oauth2_token_exchange(&ClientAuthInfo::none(), &token_req, ct)
+                .unwrap_err(),
+            Oauth2Error::InvalidScope
+        );
 
         assert!(idms_prox_write.commit().is_ok());
     }
