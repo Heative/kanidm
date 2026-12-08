@@ -139,25 +139,21 @@ impl SessionConsistency {
                             // A detached session (no parent) is explicitly configured to outlive
                             // any user auth token, so it must not be treated as orphaned even when
                             // the account has no UserAuthTokenSession entries at all.
-                            if session.parent.is_none() {
+                            let Some(parent_session_id) = session.parent.as_ref() else {
                                 debug!("Session has no parent, not enforcing parent consistency.");
-                                None
-                            } else if sessions.map(|session_map| {
-                                if let Some(parent_session_id) = session.parent.as_ref() {
-                                    // A parent session id exists - validate it exists in the account.
-                                    if let Some(parent_session) = session_map.get(parent_session_id) {
-                                        // Only match non-revoked sessions
-                                        !matches!(parent_session.state, SessionState::RevokedAt(_))
-                                    } else {
-                                        // not found
-                                        false
-                                    }
-                                } else {
-                                    // The session specifically has no parent session and so is
-                                    // not bounded by it's presence.
-                                    true
-                                }
-                            }).unwrap_or(false) {
+                                return None;
+                            };
+
+                            // A parent session id exists - validate it exists in the account and
+                            // is not revoked.
+                            let parent_is_valid = sessions
+                                .and_then(|session_map| session_map.get(parent_session_id))
+                                .map(|parent_session| {
+                                    !matches!(parent_session.state, SessionState::RevokedAt(_))
+                                })
+                                .unwrap_or(false);
+
+                            if parent_is_valid {
                                 // The parent exists and is still valid, go ahead
                                 debug!("Parent session remains valid.");
                                 None
@@ -171,7 +167,6 @@ impl SessionConsistency {
                                     debug!("Not enforcing parent session consistency on session within grace window");
                                     None
                                 }
-
                             }
                         }
                     }
