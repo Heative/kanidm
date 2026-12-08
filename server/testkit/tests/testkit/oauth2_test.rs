@@ -1308,3 +1308,235 @@ async fn test_oauth2_openid_public_consent_cant_be_disabled(rsclient: &KanidmCli
         ClientError::Http(StatusCode::FORBIDDEN, _, _)
     ));
 }
+
+/// End-to-end test that an offline_access token detaches its OAuth2 session from the user's
+/// UAT, survives logout, can be listed, and is revoked through the person OAuth2 session API.
+#[kanidmd_testkit::test]
+async fn test_oauth2_offline_access_session_revocation(rsclient: &KanidmClient) {
+    let client = get_reqwest_client();
+
+    rsclient
+        .auth_simple_password(ADMIN_TEST_USER, ADMIN_TEST_PASSWORD)
+        .await
+        .expect("Failed to authenticate as admin");
+
+    rsclient
+        .idm_oauth2_rs_basic_create(
+            TEST_INTEGRATION_RS_ID,
+            TEST_INTEGRATION_RS_DISPLAY,
+            TEST_INTEGRATION_RS_URL,
+        )
+        .await
+        .expect("Failed to create oauth2 config");
+
+    rsclient
+        .idm_oauth2_client_add_origin(
+            TEST_INTEGRATION_RS_ID,
+            &Url::parse(TEST_INTEGRATION_RS_REDIRECT_URL).expect("Invalid URL"),
+        )
+        .await
+        .expect("Failed to update oauth2 config");
+
+    rsclient
+        .idm_person_account_create(NOT_ADMIN_TEST_USERNAME, NOT_ADMIN_TEST_USERNAME)
+        .await
+        .expect("Failed to create account details");
+
+    rsclient
+        .idm_person_account_primary_credential_set_password(
+            NOT_ADMIN_TEST_USERNAME,
+            NOT_ADMIN_TEST_PASSWORD,
+        )
+        .await
+        .expect("Failed to configure account password");
+
+    // Ensure a fresh basic secret exists for us to use.
+    rsclient
+        .idm_oauth2_rs_update(TEST_INTEGRATION_RS_ID, None, None, None, true)
+        .await
+        .expect("Failed to update oauth2 config");
+
+    rsclient
+        .idm_oauth2_rs_update_scope_map(
+            TEST_INTEGRATION_RS_ID,
+            NAME_IDM_ALL_ACCOUNTS,
+            vec![OAUTH2_SCOPE_OPENID, OAUTH2_SCOPE_OFFLINE_ACCESS],
+        )
+        .await
+        .expect("Failed to update oauth2 scopes");
+
+    let client_secret = rsclient
+        .idm_oauth2_rs_get_basic_secret(TEST_INTEGRATION_RS_ID)
+        .await
+        .ok()
+        .flatten()
+        .expect("Failed to retrieve test_integration basic secret");
+
+    rsclient
+        .auth_simple_password(NOT_ADMIN_TEST_USERNAME, NOT_ADMIN_TEST_PASSWORD)
+        .await
+        .expect("Failed to authenticate as test user");
+
+    let oauth_test_uat = rsclient
+        .get_token()
+        .await
+        .expect("No user auth token found");
+
+    let pkce_secret = PkceS256Secret::default();
+    let pkce_code_challenge = general_purpose::URL_SAFE_NO_PAD.encode(pkce_secret.to_challenge());
+    let pkce_code_verifier = pkce_secret.to_verifier();
+
+    let scope = format!("{} {}", OAUTH2_SCOPE_OPENID, OAUTH2_SCOPE_OFFLINE_ACCESS);
+
+    let query = [
+        ("response_type", "code"),
+        ("client_id", TEST_INTEGRATION_RS_ID),
+        ("code_challenge", pkce_code_challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("redirect_uri", TEST_INTEGRATION_RS_REDIRECT_URL),
+        ("scope", scope.as_str()),
+        ("state", TEST_INTEGRATION_STATE_VALUE),
+    ];
+
+    let response = client
+        .get(rsclient.make_url(OAUTH2_AUTHORISE))
+        .bearer_auth(oauth_test_uat.clone())
+        .query(&query)
+        .send()
+        .await
+        .expect("Failed to send authorise request.");
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let consent_req: AuthorisationResponse = response
+        .json()
+        .await
+        .expect("Failed to access response body");
+
+    let consent_token = if let AuthorisationResponse::ConsentRequested {
+        consent_token,
+        scopes,
+        ..
+    } = consent_req
+    {
+        assert!(scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS));
+        consent_token
+    } else {
+        unreachable!("expected a consent request");
+    };
+
+    let response = client
+        .get(rsclient.make_url(OAUTH2_AUTHORISE_PERMIT))
+        .bearer_auth(oauth_test_uat)
+        .query(&[("token", consent_token.as_str())])
+        .send()
+        .await
+        .expect("Failed to send permit request.");
+
+    assert_eq!(response.status(), StatusCode::FOUND);
+
+    let redir_str = response
+        .headers()
+        .get("Location")
+        .and_then(|hv: &HeaderValue| hv.to_str().ok().map(str::to_string))
+        .expect("Invalid redirect url");
+
+    let redir_url = Url::parse(&redir_str).expect("Url parse failure");
+    let pairs: BTreeMap<_, _> = redir_url.query_pairs().collect();
+    let code = pairs.get("code").expect("code not found").to_string();
+
+    let form_req: AccessTokenRequest = GrantTypeReq::AuthorizationCode {
+        code,
+        redirect_uri: Url::parse(TEST_INTEGRATION_RS_REDIRECT_URL).expect("Invalid URL"),
+        code_verifier: Some(pkce_code_verifier),
+    }
+    .into();
+
+    let response = client
+        .post(rsclient.make_url(OAUTH2_TOKEN_ENDPOINT))
+        .basic_auth(TEST_INTEGRATION_RS_ID, Some(client_secret.clone()))
+        .form(&form_req)
+        .send()
+        .await
+        .expect("Failed to send code exchange request.");
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let atr: AccessTokenResponse = response
+        .json()
+        .await
+        .expect("Unable to decode AccessTokenResponse");
+
+    assert!(atr.scope.contains(OAUTH2_SCOPE_OFFLINE_ACCESS));
+
+    let refresh_token = atr
+        .refresh_token
+        .clone()
+        .expect("no refresh token was issued");
+
+    // The offline session should be listed as detached (no parent).
+    let sessions = rsclient
+        .idm_person_oauth2_sessions_list(NOT_ADMIN_TEST_USERNAME, true)
+        .await
+        .expect("Failed to list oauth2 sessions");
+
+    assert_eq!(sessions.len(), 1);
+    let session_id = sessions[0].id;
+    assert!(sessions[0].parent.is_none());
+
+    // Log out the UAT. The detached offline session must still refresh.
+    rsclient.logout().await.expect("Failed to logout");
+
+    let form_req: AccessTokenRequest = GrantTypeReq::RefreshToken {
+        refresh_token: refresh_token.clone(),
+        scope: None,
+    }
+    .into();
+
+    let response = client
+        .post(rsclient.make_url(OAUTH2_TOKEN_ENDPOINT))
+        .basic_auth(TEST_INTEGRATION_RS_ID, Some(client_secret.clone()))
+        .form(&form_req)
+        .send()
+        .await
+        .expect("Failed to send refresh request.");
+
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let refreshed: AccessTokenResponse = response
+        .json()
+        .await
+        .expect("Unable to decode AccessTokenResponse");
+
+    let refreshed_refresh_token = refreshed
+        .refresh_token
+        .expect("no refresh token was issued");
+
+    // Re-authenticate as an admin and revoke the OAuth2 session.
+    rsclient
+        .auth_simple_password(ADMIN_TEST_USER, ADMIN_TEST_PASSWORD)
+        .await
+        .expect("Failed to authenticate as admin");
+
+    rsclient
+        .idm_person_oauth2_session_destroy(NOT_ADMIN_TEST_USERNAME, session_id)
+        .await
+        .expect("Failed to destroy oauth2 session");
+
+    // The refresh token must now be rejected.
+    let form_req: AccessTokenRequest = GrantTypeReq::RefreshToken {
+        refresh_token: refreshed_refresh_token,
+        scope: None,
+    }
+    .into();
+
+    let response = client
+        .post(rsclient.make_url(OAUTH2_TOKEN_ENDPOINT))
+        .basic_auth(TEST_INTEGRATION_RS_ID, Some(client_secret.clone()))
+        .form(&form_req)
+        .send()
+        .await
+        .expect("Failed to send refresh request.");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
