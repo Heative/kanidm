@@ -453,3 +453,36 @@ pub async fn view_device_post(
     // then start a login flow which ends up authorizing the token at the end.
     Err((StatusCode::NOT_IMPLEMENTED, "Not implemented yet"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ConsentRequestView;
+    use askama::Template;
+
+    fn render_consent_request(offline_access: bool) -> String {
+        ConsentRequestView {
+            client_name: "Test Client".to_string(),
+            pii_scopes: Default::default(),
+            offline_access,
+            consent_token: "consent-token".to_string(),
+            redirect: None,
+        }
+        .render()
+        .expect("Failed to render")
+    }
+
+    #[test]
+    fn test_consent_request_offline_access_notice() {
+        let with_offline_access = render_consent_request(true);
+        assert!(
+            with_offline_access.contains("requesting offline access"),
+            "the offline access notice must be shown when offline_access is requested"
+        );
+
+        let without_offline_access = render_consent_request(false);
+        assert!(
+            !without_offline_access.contains("requesting offline access"),
+            "the offline access notice must not be shown otherwise"
+        );
+    }
+}
