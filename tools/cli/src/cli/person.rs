@@ -202,15 +202,21 @@ impl PersonOpt {
                         )
                         .await
                     {
-                        Ok(sessions) => {
-                            if sessions.is_empty() {
-                                println!("No OAuth2 sessions exist");
-                            } else {
-                                for session in sessions {
-                                    println!("{session}");
+                        Ok(sessions) => match opt.output_mode {
+                            OutputMode::Json => println!(
+                                "{}",
+                                serde_json::to_string(&sessions).expect("Failed to serialise json")
+                            ),
+                            OutputMode::Text => {
+                                if sessions.is_empty() {
+                                    println!("No OAuth2 sessions exist");
+                                } else {
+                                    for session in sessions {
+                                        println!("{session}");
+                                    }
                                 }
                             }
-                        }
+                        },
                         Err(e) => handle_client_error(e, opt.output_mode),
                     }
                 }
@@ -221,7 +227,7 @@ impl PersonOpt {
                         .await
                     {
                         Ok(()) => {
-                            println!("Success");
+                            opt.output_mode.print_message("Success");
                         }
                         Err(e) => {
                             error!("Error destroying OAuth2 session");
