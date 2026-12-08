@@ -2,7 +2,7 @@ use crate::{ClientError, KanidmClient};
 use kanidm_proto::{
     constants::*,
     internal::{CredentialStatus, IdentifyUserRequest, IdentifyUserResponse},
-    v1::{AccountUnixExtend, Entry, SingleStringRequest, UatStatus},
+    v1::{AccountUnixExtend, Entry, OAuth2Session, SingleStringRequest, UatStatus},
 };
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -265,6 +265,30 @@ impl KanidmClient {
     ) -> Result<(), ClientError> {
         self.perform_delete_request(
             format!("/v1/account/{}/_user_auth_token/{}", id, token_id).as_str(),
+        )
+        .await
+    }
+
+    pub async fn idm_person_oauth2_sessions_list(
+        &self,
+        id: &str,
+        include_inactive: bool,
+    ) -> Result<Vec<OAuth2Session>, ClientError> {
+        let path = if include_inactive {
+            format!("/v1/person/{id}/_oauth2_sessions?include_inactive=true")
+        } else {
+            format!("/v1/person/{id}/_oauth2_sessions")
+        };
+        self.perform_get_request(path.as_str()).await
+    }
+
+    pub async fn idm_person_oauth2_session_destroy(
+        &self,
+        id: &str,
+        session_id: Uuid,
+    ) -> Result<(), ClientError> {
+        self.perform_delete_request(
+            format!("/v1/person/{}/_oauth2_sessions/{}", id, session_id).as_str(),
         )
         .await
     }

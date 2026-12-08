@@ -136,38 +136,38 @@ impl SessionConsistency {
                             None
                         }
                         _ => {
-                            // Okay, now check the issued / grace time for parent enforcement.
-                                if sessions.map(|session_map| {
-                                    if let Some(parent_session_id) = session.parent.as_ref() {
-                                        // A parent session id exists - validate it exists in the account.
-                                        if let Some(parent_session) = session_map.get(parent_session_id) {
-                                            // Only match non-revoked sessions
-                                            !matches!(parent_session.state, SessionState::RevokedAt(_))
-                                        } else {
-                                            // not found
-                                            false
-                                        }
-                                    } else {
-                                        // The session specifically has no parent session and so is
-                                        // not bounded by it's presence.
-                                        true
-                                    }
-                                }).unwrap_or(false) {
-                                    // The parent exists and is still valid, go ahead
-                                    debug!("Parent session remains valid.");
-                                    None
-                                } else {
-                                    // Can't find the parent. Are we within grace window
-                                    if session.issued_at + AUTH_TOKEN_GRACE_WINDOW <= curtime_odt {
-                                        info!(%o2_session_id, parent_id = ?session.parent, "Removing orphaned oauth2 session");
-                                        Some(PartialValue::Refer(*o2_session_id))
-                                    } else {
-                                        // Grace window is still in effect
-                                        debug!("Not enforcing parent session consistency on session within grace window");
-                                        None
-                                    }
+                            // A detached session (no parent) is explicitly configured to outlive
+                            // any user auth token, so it must not be treated as orphaned even when
+                            // the account has no UserAuthTokenSession entries at all.
+                            let Some(parent_session_id) = session.parent.as_ref() else {
+                                debug!("Session has no parent, not enforcing parent consistency.");
+                                return None;
+                            };
 
+                            // A parent session id exists - validate it exists in the account and
+                            // is not revoked.
+                            let parent_is_valid = sessions
+                                .and_then(|session_map| session_map.get(parent_session_id))
+                                .map(|parent_session| {
+                                    !matches!(parent_session.state, SessionState::RevokedAt(_))
+                                })
+                                .unwrap_or(false);
+
+                            if parent_is_valid {
+                                // The parent exists and is still valid, go ahead
+                                debug!("Parent session remains valid.");
+                                None
+                            } else {
+                                // Can't find the parent. Are we within grace window
+                                if session.issued_at + AUTH_TOKEN_GRACE_WINDOW <= curtime_odt {
+                                    info!(%o2_session_id, parent_id = ?session.parent, "Removing orphaned oauth2 session");
+                                    Some(PartialValue::Refer(*o2_session_id))
+                                } else {
+                                    // Grace window is still in effect
+                                    debug!("Not enforcing parent session consistency on session within grace window");
+                                    None
                                 }
+                            }
                         }
                     }
 
@@ -786,6 +786,219 @@ mod tests {
         let entry = server_txn.internal_search_uuid(tuuid).expect("failed");
 
         // Note it's a not condition now.
+        let session = entry
+            .get_ava_as_oauth2session_map(Attribute::OAuth2Session)
+            .and_then(|sessions| sessions.get(&session_id))
+            .expect("No session map found");
+        assert!(matches!(session.state, SessionState::RevokedAt(_)));
+
+        assert!(server_txn.commit().is_ok());
+    }
+
+    // Test that a detached (parentless) oauth2 session is not treated as orphaned when
+    // the account has no user auth token sessions at all.
+    #[qs_test]
+    async fn test_session_consistency_oauth2_detached_no_uat_survives(server: &QueryServer) {
+        let curtime = duration_from_epoch_now();
+        let curtime_odt = OffsetDateTime::UNIX_EPOCH + curtime;
+        let past_grace = curtime + AUTH_TOKEN_GRACE_WINDOW;
+
+        let mut server_txn = server.write(curtime).await.unwrap();
+
+        let tuuid = uuid!("cc8e95b4-c24f-4d68-ba54-8bed76f63930");
+        let rs_uuid = Uuid::new_v4();
+
+        let e1 = entry_init!(
+            (Attribute::Class, EntryClass::Object.to_value()),
+            (Attribute::Class, EntryClass::Person.to_value()),
+            (Attribute::Class, EntryClass::Account.to_value()),
+            (Attribute::Name, Value::new_iname("testperson1")),
+            (Attribute::Uuid, Value::Uuid(tuuid)),
+            (Attribute::Description, Value::new_utf8s("testperson1")),
+            (Attribute::DisplayName, Value::new_utf8s("testperson1"))
+        );
+
+        let e2 = entry_init!(
+            (Attribute::Class, EntryClass::Object.to_value()),
+            (Attribute::Class, EntryClass::Account.to_value()),
+            (
+                Attribute::Class,
+                EntryClass::OAuth2ResourceServer.to_value()
+            ),
+            (
+                Attribute::Class,
+                EntryClass::OAuth2ResourceServerBasic.to_value()
+            ),
+            (Attribute::Uuid, Value::Uuid(rs_uuid)),
+            (Attribute::Name, Value::new_iname("test_resource_server")),
+            (
+                Attribute::DisplayName,
+                Value::new_utf8s("test_resource_server")
+            ),
+            (
+                Attribute::OAuth2RsOriginLanding,
+                Value::new_url_s("https://demo.example.com").unwrap()
+            ),
+            (
+                Attribute::OAuth2RsScopeMap,
+                Value::new_oauthscopemap(
+                    UUID_IDM_ALL_ACCOUNTS,
+                    btreeset![OAUTH2_SCOPE_OPENID.to_string()]
+                )
+                .expect("invalid oauthscope")
+            )
+        );
+
+        let ce = CreateEvent::new_internal(vec![e1, e2]);
+        assert!(server_txn.create(&ce).is_ok());
+
+        // A detached session that never expires, with no parent and no UAT present.
+        let session_id = Uuid::new_v4();
+        let session = Value::OAuth2Session(
+            session_id,
+            OAuth2Session {
+                parent: None,
+                state: SessionState::NeverExpires,
+                issued_at: curtime_odt,
+                rs_uuid,
+            },
+        );
+
+        let modlist = ModifyList::new_append(Attribute::OAuth2Session, session);
+
+        server_txn
+            .internal_modify(
+                &filter!(f_eq(Attribute::Uuid, PartialValue::Uuid(tuuid))),
+                &modlist,
+            )
+            .expect("Failed to modify user");
+
+        assert!(server_txn.commit().is_ok());
+
+        // Move past the grace window. Since there is no parent, the detached session must
+        // survive even though the account has no UserAuthTokenSession attribute at all.
+        let mut server_txn = server.write(past_grace).await.unwrap();
+
+        let modlist = ModifyList::new_purge_and_set(
+            Attribute::Description,
+            Value::new_utf8s("test person 1 change"),
+        );
+
+        server_txn
+            .internal_modify(
+                &filter!(f_eq(Attribute::Uuid, PartialValue::Uuid(tuuid))),
+                &modlist,
+            )
+            .expect("Failed to modify user");
+
+        let entry = server_txn.internal_search_uuid(tuuid).expect("failed");
+
+        let session = entry
+            .get_ava_as_oauth2session_map(Attribute::OAuth2Session)
+            .and_then(|sessions| sessions.get(&session_id))
+            .expect("detached session must survive without a parent");
+        assert!(matches!(session.state, SessionState::NeverExpires));
+
+        assert!(server_txn.commit().is_ok());
+    }
+
+    // A detached (parentless) oauth2 session is still removed when it expires.
+    #[qs_test]
+    async fn test_session_consistency_oauth2_detached_expiry_cleanup(server: &QueryServer) {
+        let curtime = duration_from_epoch_now();
+        let curtime_odt = OffsetDateTime::UNIX_EPOCH + curtime;
+
+        let exp_curtime = curtime + Duration::from_secs(60);
+        let exp_curtime_odt = OffsetDateTime::UNIX_EPOCH + exp_curtime;
+
+        let mut server_txn = server.write(curtime).await.unwrap();
+
+        let tuuid = uuid!("cc8e95b4-c24f-4d68-ba54-8bed76f63930");
+        let rs_uuid = Uuid::new_v4();
+
+        let e1 = entry_init!(
+            (Attribute::Class, EntryClass::Object.to_value()),
+            (Attribute::Class, EntryClass::Person.to_value()),
+            (Attribute::Class, EntryClass::Account.to_value()),
+            (Attribute::Name, Value::new_iname("testperson1")),
+            (Attribute::Uuid, Value::Uuid(tuuid)),
+            (Attribute::Description, Value::new_utf8s("testperson1")),
+            (Attribute::DisplayName, Value::new_utf8s("testperson1"))
+        );
+
+        let e2 = entry_init!(
+            (Attribute::Class, EntryClass::Object.to_value()),
+            (Attribute::Class, EntryClass::Account.to_value()),
+            (
+                Attribute::Class,
+                EntryClass::OAuth2ResourceServer.to_value()
+            ),
+            (
+                Attribute::Class,
+                EntryClass::OAuth2ResourceServerBasic.to_value()
+            ),
+            (Attribute::Uuid, Value::Uuid(rs_uuid)),
+            (Attribute::Name, Value::new_iname("test_resource_server")),
+            (
+                Attribute::DisplayName,
+                Value::new_utf8s("test_resource_server")
+            ),
+            (
+                Attribute::OAuth2RsOriginLanding,
+                Value::new_url_s("https://demo.example.com").unwrap()
+            ),
+            (
+                Attribute::OAuth2RsScopeMap,
+                Value::new_oauthscopemap(
+                    UUID_IDM_ALL_ACCOUNTS,
+                    btreeset![OAUTH2_SCOPE_OPENID.to_string()]
+                )
+                .expect("invalid oauthscope")
+            )
+        );
+
+        let ce = CreateEvent::new_internal(vec![e1, e2]);
+        assert!(server_txn.create(&ce).is_ok());
+
+        let session_id = Uuid::new_v4();
+        let session = Value::OAuth2Session(
+            session_id,
+            OAuth2Session {
+                parent: None,
+                state: SessionState::ExpiresAt(exp_curtime_odt),
+                issued_at: curtime_odt,
+                rs_uuid,
+            },
+        );
+
+        let modlist = ModifyList::new_append(Attribute::OAuth2Session, session);
+
+        server_txn
+            .internal_modify(
+                &filter!(f_eq(Attribute::Uuid, PartialValue::Uuid(tuuid))),
+                &modlist,
+            )
+            .expect("Failed to modify user");
+
+        assert!(server_txn.commit().is_ok());
+
+        // Move to the expiry time. The detached session must be cleaned up.
+        let mut server_txn = server.write(exp_curtime).await.unwrap();
+
+        let modlist = ModifyList::new_purge_and_set(
+            Attribute::Description,
+            Value::new_utf8s("test person 1 change"),
+        );
+
+        server_txn
+            .internal_modify(
+                &filter!(f_eq(Attribute::Uuid, PartialValue::Uuid(tuuid))),
+                &modlist,
+            )
+            .expect("Failed to modify user");
+
+        let entry = server_txn.internal_search_uuid(tuuid).expect("failed");
+
         let session = entry
             .get_ava_as_oauth2session_map(Attribute::OAuth2Session)
             .and_then(|sessions| sessions.get(&session_id))

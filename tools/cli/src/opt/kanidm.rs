@@ -601,6 +601,30 @@ pub enum AccountUserAuthToken {
 }
 
 #[derive(Debug, Subcommand, Clone)]
+pub enum PersonOAuth2Session {
+    /// List the OAuth2 sessions associated to this person.
+    #[clap(name = "list")]
+    List {
+        #[clap(flatten)]
+        aopts: AccountCommonOpt,
+
+        /// Include expired and revoked sessions.
+        #[clap(long)]
+        include_inactive: bool,
+    },
+    /// Destroy / revoke an OAuth2 session for this person.
+    #[clap(name = "destroy")]
+    Destroy {
+        #[clap(flatten)]
+        aopts: AccountCommonOpt,
+
+        /// The UUID of the OAuth2 session to destroy.
+        #[clap(name = "session-id")]
+        session_id: Uuid,
+    },
+}
+
+#[derive(Debug, Subcommand, Clone)]
 pub enum PersonOpt {
     /// Manage the credentials this person uses for authentication
     #[clap(name = "credential")]
@@ -625,6 +649,12 @@ pub enum PersonOpt {
     Session {
         #[clap(subcommand)]
         commands: AccountUserAuthToken,
+    },
+    /// Manage OAuth2 sessions associated to this person.
+    #[clap(name = "oauth2-session")]
+    OAuth2Session {
+        #[clap(subcommand)]
+        commands: PersonOAuth2Session,
     },
     /// Manage ssh public key's associated to this person
     #[clap(name = "ssh")]

@@ -2254,6 +2254,34 @@ pub async fn person_id_oauth2_sessions_get(
 }
 
 #[utoipa::path(
+    delete,
+    path = "/v1/person/{id}/_oauth2_sessions/{session_id}",
+    params(
+        ("id" = String, Path, description = "Id of the person to destroy OAuth2 session of"),
+        ("session_id" = Uuid, Path, description = "Id of the OAuth2 session to destroy"),
+    ),
+    responses(
+        DefaultApiResponse,
+    ),
+    security(("token_jwt" = [])),
+    tag = "person",
+    operation_id = "person_oauth2_session_delete"
+)]
+pub async fn person_id_oauth2_session_delete(
+    State(state): State<ServerState>,
+    Extension(kopid): Extension<KOpId>,
+    VerifiedClientInformation(client_auth_info): VerifiedClientInformation,
+    Path((id, session_id)): Path<(String, Uuid)>,
+) -> Result<Json<()>, WebError> {
+    state
+        .qe_w_ref
+        .handle_user_oauth2_session_destroy(client_auth_info, id, session_id, kopid.eventid)
+        .await
+        .map(Json::from)
+        .map_err(WebError::from)
+}
+
+#[utoipa::path(
     get,
     path = "/v1/group",
     responses(
@@ -3341,6 +3369,10 @@ pub(crate) fn route_setup(state: ServerState) -> Router<ServerState> {
         .route(
             "/v1/person/{id}/_oauth2_sessions",
             get(person_id_oauth2_sessions_get),
+        )
+        .route(
+            "/v1/person/{id}/_oauth2_sessions/{session_id}",
+            delete(person_id_oauth2_session_delete),
         )
         // Service accounts
         .route(

@@ -24,6 +24,11 @@
 			<p>If this site requests different personal information in the future we will check with you again.</p>
 		</div>
 	(% endif %)
+	(% if offline_access %)
+		<div>
+			<p>This site is requesting offline access. If you proceed, it will be able to access your information after you sign out of Kanidm until you revoke its access.</p>
+		</div>
+	(% endif %)
 	<form id="login" action="/ui/oauth2/consent" method="post">
 		(% if let Some(redirect) = redirect %)
 			<input type="hidden" id="redirect" name="redirect" value="(( redirect ))" />

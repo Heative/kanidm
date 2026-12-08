@@ -1,7 +1,8 @@
 use crate::{
     common::try_expire_at_from_string, handle_client_error, password_prompt, AccountCertificate,
     AccountCredential, AccountRadius, AccountSsh, AccountUserAuthToken, AccountValidity,
-    KanidmClientParser, OpType, OutputMode, PersonApplicationOpt, PersonOpt, PersonPosix,
+    KanidmClientParser, OpType, OutputMode, PersonApplicationOpt, PersonOAuth2Session, PersonOpt,
+    PersonPosix,
 };
 use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password, Select};
 use kanidm_client::{ClientError, KanidmClient};
@@ -188,6 +189,53 @@ impl PersonOpt {
                     }
                 }
             }, // End PersonOpt::Session
+            PersonOpt::OAuth2Session { commands } => match commands {
+                PersonOAuth2Session::List {
+                    aopts,
+                    include_inactive,
+                } => {
+                    let client = opt.to_client(OpType::Read).await;
+                    match client
+                        .idm_person_oauth2_sessions_list(
+                            aopts.account_id.as_str(),
+                            *include_inactive,
+                        )
+                        .await
+                    {
+                        Ok(sessions) => match opt.output_mode {
+                            OutputMode::Json => println!(
+                                "{}",
+                                serde_json::to_string(&sessions).expect("Failed to serialise json")
+                            ),
+                            OutputMode::Text => {
+                                if sessions.is_empty() {
+                                    println!("No OAuth2 sessions exist");
+                                } else {
+                                    for session in sessions {
+                                        println!("{session}");
+                                    }
+                                }
+                            }
+                        },
+                        Err(e) => handle_client_error(e, opt.output_mode),
+                    }
+                }
+                PersonOAuth2Session::Destroy { aopts, session_id } => {
+                    let client = opt.to_client(OpType::Write).await;
+                    match client
+                        .idm_person_oauth2_session_destroy(aopts.account_id.as_str(), *session_id)
+                        .await
+                    {
+                        Ok(()) => {
+                            opt.output_mode.print_message("Success");
+                        }
+                        Err(e) => {
+                            error!("Error destroying OAuth2 session");
+                            handle_client_error(e, opt.output_mode);
+                        }
+                    }
+                }
+            }, // End PersonOpt::OAuth2Session
             PersonOpt::Ssh { commands } => match commands {
                 AccountSsh::List(aopt) => {
                     let client = opt.to_client(OpType::Read).await;

@@ -954,6 +954,26 @@ impl DestroySessionTokenEvent {
     }
 }
 
+pub struct DestroyOAuth2SessionEvent {
+    // Who initiated this?
+    pub ident: Identity,
+    // Who is it targeting?
+    pub target: Uuid,
+    // Which oauth2 session id.
+    pub session_id: Uuid,
+}
+
+impl DestroyOAuth2SessionEvent {
+    #[cfg(test)]
+    pub fn new_internal(target: Uuid, session_id: Uuid) -> Self {
+        DestroyOAuth2SessionEvent {
+            ident: Identity::from_internal(),
+            target,
+            session_id,
+        }
+    }
+}
+
 impl IdmServerProxyWriteTransaction<'_> {
     pub fn account_destroy_session_token(
         &mut self,
@@ -991,6 +1011,57 @@ impl IdmServerProxyWriteTransaction<'_> {
             )
             .map_err(|e| {
                 admin_error!("Failed to destroy user auth token {:?}", e);
+                e
+            })
+    }
+
+    pub fn account_destroy_oauth2_session(
+        &mut self,
+        dose: &DestroyOAuth2SessionEvent,
+    ) -> Result<(), OperationError> {
+        // Delete the oauth2 session with the matching session id.
+        let modlist = ModifyList::new_list(vec![Modify::Removed(
+            Attribute::OAuth2Session,
+            PartialValue::Refer(dose.session_id),
+        )]);
+
+        // We only elevate a ReadOnly identity to ReadWrite when a user is revoking their own
+        // OAuth2 session, so they don't have to force a re-auth to do so. Any other case
+        // (admin revoking another user's session, synchronise identities, etc) must present a
+        // genuine ReadWrite scope or it will be denied by the access-control layer.
+        let projected_ident;
+        let ident = if dose.ident.get_uuid() == dose.target
+            && dose.ident.access_scope() == AccessScope::ReadOnly
+        {
+            projected_ident = dose.ident.project_with_scope(AccessScope::ReadWrite);
+            &projected_ident
+        } else {
+            &dose.ident
+        };
+
+        self.qs_write
+            .impersonate_modify(
+                // Filter as executed
+                &filter!(f_and!([
+                    f_eq(Attribute::Uuid, PartialValue::Uuid(dose.target)),
+                    f_eq(
+                        Attribute::OAuth2Session,
+                        PartialValue::Refer(dose.session_id)
+                    )
+                ])),
+                // Filter as intended (acp)
+                &filter_all!(f_and!([
+                    f_eq(Attribute::Uuid, PartialValue::Uuid(dose.target)),
+                    f_eq(
+                        Attribute::OAuth2Session,
+                        PartialValue::Refer(dose.session_id)
+                    )
+                ])),
+                &modlist,
+                ident,
+            )
+            .map_err(|e| {
+                admin_error!("Failed to destroy user oauth2 session {:?}", e);
                 e
             })
     }

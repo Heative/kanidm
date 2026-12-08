@@ -19,7 +19,7 @@ use kanidmd_lib::{
     event::{CreateEvent, DeleteEvent, ModifyEvent, ReviveRecycledEvent},
     filter::{Filter, FilterInvalid},
     idm::{
-        account::DestroySessionTokenEvent,
+        account::{DestroyOAuth2SessionEvent, DestroySessionTokenEvent},
         credupdatesession::{
             CredentialUpdateIntentTokenExchange, CredentialUpdateSessionToken,
             InitCredentialUpdateEvent, InitCredentialUpdateIntentEvent,
@@ -407,6 +407,46 @@ impl QueryServerWriteV1 {
         })?;
         idms_prox_write
             .generate_service_account_password(&gpe)
+            .and_then(|r| idms_prox_write.commit().map(|_| r))
+    }
+
+    #[instrument(
+        level = "info",
+        skip_all,
+        fields(uuid = ?eventid)
+    )]
+    pub async fn handle_user_oauth2_session_destroy(
+        &self,
+        client_auth_info: ClientAuthInfo,
+        uuid_or_name: String,
+        session_id: Uuid,
+        eventid: Uuid,
+    ) -> Result<(), OperationError> {
+        let ct = duration_from_epoch_now();
+        let mut idms_prox_write = self.idms.proxy_write(ct).await?;
+        let ident = idms_prox_write
+            .validate_client_auth_info_to_ident(client_auth_info, ct)
+            .map_err(|e| {
+                error!(err = ?e, "Invalid identity");
+                e
+            })?;
+
+        let target = idms_prox_write
+            .qs_write
+            .name_to_uuid(uuid_or_name.as_str())
+            .map_err(|e| {
+                error!(err = ?e, "Error resolving id to target");
+                e
+            })?;
+
+        let dose = DestroyOAuth2SessionEvent {
+            ident,
+            target,
+            session_id,
+        };
+
+        idms_prox_write
+            .account_destroy_oauth2_session(&dose)
             .and_then(|r| idms_prox_write.commit().map(|_| r))
     }
 

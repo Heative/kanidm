@@ -41,6 +41,7 @@ struct ConsentRequestView {
     client_name: String,
     // scopes: BTreeSet<String>,
     pii_scopes: BTreeSet<String>,
+    offline_access: bool,
     consent_token: String,
     redirect: Option<String>,
 }
@@ -161,10 +162,11 @@ async fn oauth2_auth_req(
         }
         Ok(AuthoriseResponse::ConsentRequested {
             client_name,
-            scopes: _,
+            scopes,
             pii_scopes,
             consent_token,
         }) => {
+            let offline_access = scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS);
             // We can just render the form now, the consent token has everything we need.
             (
                 jar,
@@ -172,6 +174,7 @@ async fn oauth2_auth_req(
                     client_name,
                     // scopes,
                     pii_scopes,
+                    offline_access,
                     consent_token,
                     redirect: None,
                 },
@@ -449,4 +452,37 @@ pub async fn view_device_post(
     // TODO: when the user POST's this form we need to check the user code and see if it's valid
     // then start a login flow which ends up authorizing the token at the end.
     Err((StatusCode::NOT_IMPLEMENTED, "Not implemented yet"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConsentRequestView;
+    use askama::Template;
+
+    fn render_consent_request(offline_access: bool) -> String {
+        ConsentRequestView {
+            client_name: "Test Client".to_string(),
+            pii_scopes: Default::default(),
+            offline_access,
+            consent_token: "consent-token".to_string(),
+            redirect: None,
+        }
+        .render()
+        .expect("Failed to render")
+    }
+
+    #[test]
+    fn test_consent_request_offline_access_notice() {
+        let with_offline_access = render_consent_request(true);
+        assert!(
+            with_offline_access.contains("requesting offline access"),
+            "the offline access notice must be shown when offline_access is requested"
+        );
+
+        let without_offline_access = render_consent_request(false);
+        assert!(
+            !without_offline_access.contains("requesting offline access"),
+            "the offline access notice must not be shown otherwise"
+        );
+    }
 }
