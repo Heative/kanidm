@@ -41,6 +41,7 @@ struct ConsentRequestView {
     client_name: String,
     // scopes: BTreeSet<String>,
     pii_scopes: BTreeSet<String>,
+    offline_access: bool,
     consent_token: String,
     redirect: Option<String>,
 }
@@ -161,10 +162,11 @@ async fn oauth2_auth_req(
         }
         Ok(AuthoriseResponse::ConsentRequested {
             client_name,
-            scopes: _,
+            scopes,
             pii_scopes,
             consent_token,
         }) => {
+            let offline_access = scopes.contains(OAUTH2_SCOPE_OFFLINE_ACCESS);
             // We can just render the form now, the consent token has everything we need.
             (
                 jar,
@@ -172,6 +174,7 @@ async fn oauth2_auth_req(
                     client_name,
                     // scopes,
                     pii_scopes,
+                    offline_access,
                     consent_token,
                     redirect: None,
                 },
