@@ -2736,7 +2736,13 @@ impl IdmServerProxyReadTransaction<'_> {
 
         let session_id = ident.get_session_id();
 
+        let prompt_consent = auth_req.prompt.contains(&Prompt::Consent);
+
         let consent_required = (
+                // prompt=consent always requires a fresh consent interaction.
+                prompt_consent
+                // OR
+                ||
                 // consent was NOT previously granted, we SHOULD request it.
                 !consent_previously_granted
                 // OR
@@ -2750,7 +2756,7 @@ impl IdmServerProxyReadTransaction<'_> {
             // AND
             &&
             // consent prompt is enabled. This can only be false on confidential clients.
-            o2rs.enable_consent_prompt();
+            (prompt_consent || o2rs.enable_consent_prompt());
 
         if !consent_required {
             if event_enabled!(tracing::Level::DEBUG) {
@@ -9527,40 +9533,79 @@ mod tests {
         );
     }
 
-    //TODO: Implement prompt=consent. Requires supporting prompt=login%20consent which will require extra thinking
+    /// OIDC Core 1.0 §3.1.2.1 prompt=consent:
+    ///
+    /// > The Authorization Server SHOULD prompt the End-User for consent before
+    /// > returning information to the Client.
+    ///
+    /// If the user is logged in and has already given consent, we prompt for consent again.
+    #[idm_test]
+    async fn test_idm_oauth2_prompt_consent_forces_reconsent(
+        idms: &IdmServer,
+        _idms_delayed: &mut IdmServerDelayed,
+    ) {
+        let ct = Duration::from_secs(TEST_CURRENT_TIME);
+        let (_secret, uat, ident, _) =
+            setup_oauth2_resource_server_basic(idms, ct, true, false, false).await;
 
-    // /// OIDC Core 1.0 §3.1.2.1 prompt=consent:
-    // ///
-    // /// > The Authorization Server SHOULD prompt the End-User for consent before
-    // /// > returning information to the Client.
-    // ///
-    // /// If the user is logged in and has already given consent, we prompt for consent again
-    // #[idm_test]
-    // async fn test_idm_oauth2_prompt_consent_forces_reconsent(
-    //     idms: &IdmServer,
-    //     _idms_delayed: &mut IdmServerDelayed,
-    // ) {
-    //     let ct = Duration::from_secs(TEST_CURRENT_TIME);
-    //     let (_secret, uat, ident, _) =
-    //         setup_oauth2_resource_server_basic(idms, ct, true, false, false).await;
+        // First, grant consent via the normal flow.
+        let ident = grant_consent_for_identity(idms, &ident, &uat, ct).await;
 
-    //     // First, grant consent via the normal flow.
-    //     let ident = grant_consent_for_identity(idms, &ident, &uat, ct).await;
+        // Now issue prompt=consent - should force re-consent even though
+        // the user has previously consented.
+        let idms_prox_read = idms.proxy_read().await.unwrap();
+        let pkce_secret = PkceS256Secret::default();
+        let auth_req_ctx = AuthorisationRequestContext { resumed: false };
 
-    //     // Now issue prompt=consent - should force re-consent even though
-    //     // the user has previously consented.
-    //     let idms_prox_read = idms.proxy_read().await.unwrap();
-    //     let pkce_secret = PkceS256Secret::default();
+        let auth_req = auth_req_with_prompt(pkce_secret.to_request(), Vec::from([Prompt::Consent]));
 
-    //     let auth_req = auth_req_with_prompt(pkce_secret.to_request(), Vec::from([Prompt::Consent]));
+        let result = idms_prox_read
+            .check_oauth2_authorisation(Some(&ident), &auth_req, &auth_req_ctx, ct)
+            .expect("prompt=consent should not error");
 
-    //     let result = idms_prox_read
-    //         .check_oauth2_authorisation(Some(&ident), &auth_req, &auth_req_ctx, ct)
-    //         .expect("prompt=consent should not error");
+        assert!(
+            matches!(result, AuthoriseResponse::ConsentRequested { .. }),
+            "prompt=consent must force the consent screen even when consent was previously granted"
+        );
+    }
 
-    //     assert!(
-    //         matches!(result, AuthoriseResponse::ConsentRequested { .. }),
-    //         "prompt=consent must force the consent screen even when consent was previously granted"
-    //     );
-    // }
+    // prompt=login consent must re-authenticate first, then still request consent once the
+    // session has been resumed.
+    #[idm_test]
+    async fn test_idm_oauth2_prompt_login_consent(
+        idms: &IdmServer,
+        _idms_delayed: &mut IdmServerDelayed,
+    ) {
+        let ct = Duration::from_secs(TEST_CURRENT_TIME);
+        let (_secret, uat, ident, _) =
+            setup_oauth2_resource_server_basic(idms, ct, true, false, false).await;
+
+        let ident = grant_consent_for_identity(idms, &ident, &uat, ct).await;
+
+        let idms_prox_read = idms.proxy_read().await.unwrap();
+        let pkce_secret = PkceS256Secret::default();
+
+        let auth_req = auth_req_with_prompt(
+            pkce_secret.to_request(),
+            Vec::from([Prompt::Login, Prompt::Consent]),
+        );
+
+        let auth_req_ctx = AuthorisationRequestContext { resumed: false };
+        let result = idms_prox_read
+            .check_oauth2_authorisation(Some(&ident), &auth_req, &auth_req_ctx, ct)
+            .expect("prompt=login consent should not error");
+        assert!(
+            matches!(result, AuthoriseResponse::ReauthenticationRequired { .. }),
+            "prompt=login must force re-authentication"
+        );
+
+        let auth_req_ctx = AuthorisationRequestContext { resumed: true };
+        let result = idms_prox_read
+            .check_oauth2_authorisation(Some(&ident), &auth_req, &auth_req_ctx, ct)
+            .expect("prompt=login consent should not error");
+        assert!(
+            matches!(result, AuthoriseResponse::ConsentRequested { .. }),
+            "prompt=consent must still force consent after re-authentication"
+        );
+    }
 }
